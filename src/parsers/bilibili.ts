@@ -140,10 +140,15 @@ async function getVideoStream(ctx: Context, aid: number, bvid: string, cid: numb
 }
 
 // --- 链接匹配规则 ---
+
+// 国际化路由前缀，形如 /zh-Hans/、/zh-Hant/、/en/。
+// B站只在部分页面启用语言路径，实测支持 video、bangumi/play、space.bilibili.com。
+const localeSource = String.raw`(?:[a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?\/)?`;
+
 const linkRules = [
     // Video: 匹配 BV/av 号
     {
-        pattern: /(?:https?:\/\/)?(?:www\.|m\.)?bilibili\.com\/video\/([aA][vV]\d+|[bB][vV][1-9A-HJ-NP-Za-km-z]{10})\b/gi,
+        pattern: new RegExp(`(?:https?:\\/\\/)?(?:www\\.|m\\.)?bilibili\\.com\\/${localeSource}video\\/([aA][vV]\\d+|[bB][vV][1-9A-HJ-NP-Za-km-z]{10})\\b`, 'gi'),
         type: "video" as const,
     },
     // Live: 直播
@@ -164,7 +169,7 @@ const linkRules = [
     },
     // Space: 个人空间 (支持 space.bilibili.com 和 bilibili.com/space)
     {
-        pattern: /(?:https?:\/\/)?(?:space\.bilibili\.com|(?:www|m)\.bilibili\.com\/space)\/(\d+)\b/gi,
+        pattern: new RegExp(`(?:https?:\\/\\/)?(?:space\\.bilibili\\.com\\/${localeSource}|(?:www|m)\\.bilibili\\.com\\/space\\/)(\\d+)\\b`, 'gi'),
         type: "space" as const,
     },
     // Audio: 音乐 (au)
@@ -179,12 +184,12 @@ const linkRules = [
     },
     // Bangumi EP: 番剧单集
     {
-        pattern: /(?:https?:\/\/)?(?:www|m)\.bilibili\.com\/bangumi\/play\/ep(\d+)\b/gi,
+        pattern: new RegExp(`(?:https?:\\/\\/)?(?:www|m)\\.bilibili\\.com\\/${localeSource}bangumi\\/play\\/ep(\\d+)\\b`, 'gi'),
         type: "bangumi_ep" as const,
     },
     // Bangumi SS: 番剧 Season
     {
-        pattern: /(?:https?:\/\/)?(?:www|m)\.bilibili\.com\/bangumi\/play\/ss(\d+)\b/gi,
+        pattern: new RegExp(`(?:https?:\\/\\/)?(?:www|m)\\.bilibili\\.com\\/${localeSource}bangumi\\/play\\/ss(\\d+)\\b`, 'gi'),
         type: "bangumi_ss" as const,
     },
     // Bangumi MD: 媒体 ID
