@@ -1,7 +1,7 @@
 // src/parsers/xiaohongshu.ts
 
 import {Context, h, Logger, Session} from 'koishi';
-import {FileInfo, Link, ParsedInfo, PluginConfig, XhsInitialState} from '../types';
+import {FileInfo, Link, ParsedInfo, PluginConfig, XhsInitialState, XhsNoteVideo} from '../types';
 // @ts-ignore
 import {Cookie, Page} from 'puppeteer';
 import {load} from 'cheerio';
@@ -325,6 +325,61 @@ export async function init(ctx: Context, config: PluginConfig) {
     });
 }
 
+const PREFERRED_VIDEO_CODECS = ['h264', 'h265', 'h266', 'av1'];
+
+function normalizeVideoUrl(url: unknown): string | null {
+    if (typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('//')) return `https:${trimmed}`;
+    return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+function pickStreamEntryUrl(entry: any): string | null {
+    const direct = normalizeVideoUrl(entry?.masterUrl) ?? normalizeVideoUrl(entry?.master_url);
+    if (direct) return direct;
+    const backups = entry?.backupUrls ?? entry?.backup_urls;
+    if (!Array.isArray(backups)) return null;
+    for (const backup of backups) {
+        const url = normalizeVideoUrl(backup);
+        if (url) return url;
+    }
+    return null;
+}
+
+function pickStreamUrl(streams: unknown): string | null {
+    if (!streams || typeof streams !== 'object') return null;
+    const table = streams as Record<string, unknown>;
+    // 已知 codec 键优先，其余键按页面给出的顺序兜底
+    const keys = [
+        ...PREFERRED_VIDEO_CODECS.filter((codec) => codec in table),
+        ...Object.keys(table).filter((key) => !PREFERRED_VIDEO_CODECS.includes(key)),
+    ];
+    for (const key of keys) {
+        const entries = table[key];
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+            const url = pickStreamEntryUrl(entry);
+            if (url) return url;
+        }
+    }
+    return null;
+}
+
+/** 从笔记视频数据里取直链；media.stream 缺失时退回 mediaV2 里的同一份流数据 */
+export function extractVideoUrl(video?: XhsNoteVideo): string | null {
+    if (!video) return null;
+    const fromMedia = pickStreamUrl(video.media?.stream);
+    if (fromMedia) return fromMedia;
+    if (typeof video.mediaV2 !== 'string') return null;
+    try {
+        const mediaV2 = JSON.parse(video.mediaV2) as { stream?: Record<string, unknown> };
+        return pickStreamUrl(mediaV2?.stream);
+    } catch {
+        return null;
+    }
+}
+
 /**
  * 处理单个小红书链接
  * @param ctx Koishi Context
@@ -387,11 +442,12 @@ export async function process(ctx: Context, config: PluginConfig, link: Link, se
 
         if (noteData.type === 'video' && noteData.video) {
             logger.debug(`[XHS Video Debug] 发现视频笔记，视频数据对象: \n${JSON.stringify(noteData.video, null, 2)}`);
-            if (noteData.video.media?.stream?.h264?.[0]?.masterUrl) {
-                videoUrl = noteData.video.media.stream.h264[0].masterUrl;
+            videoUrl = extractVideoUrl(noteData.video);
+            if (videoUrl) {
                 logger.debug(`[XHS Video Debug] 已提取视频链接: ${videoUrl}`);
             } else {
-                logger.warn('[XHS Video Debug] 未能从预期路径 `note.video.media.stream.h264[0].masterUrl` 找到视频链接。');
+                const streamKeys = Object.keys(noteData.video.media?.stream ?? {});
+                logger.warn(`[XHS Video Debug] 视频数据中没有可用的直链（stream 键: ${streamKeys.join(', ') || '无'}）。`);
             }
 
             if (noteData.imageList && noteData.imageList.length > 0) {

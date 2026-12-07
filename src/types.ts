@@ -230,14 +230,20 @@ export interface XhsNoteData {
         shareCount: string;
     };
     imageList?: XhsImage[];
-    video?: {
-        media: {
-            duration: number;
-            stream: {
-                h264: { masterUrl: string }[];
-            };
-        };
+    video?: XhsNoteVideo;
+}
+
+export interface XhsVideoStream {
+    masterUrl?: string;
+    backupUrls?: string[];
+}
+
+export interface XhsNoteVideo {
+    media?: {
+        duration?: number;
+        stream?: { [codec: string]: XhsVideoStream[] };
     };
+    mediaV2?: string;
 }
 
 export interface XhsInitialState {
