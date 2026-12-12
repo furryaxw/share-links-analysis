@@ -293,7 +293,12 @@ export async function match(content: string, ctx: Context, config: PluginConfig)
             const finalUrl = await expandShortLink(ctx, link.url, config, logger, proxy);
             const resolved = collectLinks(finalUrl).filter(item => item.type !== 'short');
             if (resolved.length === 0) {
-                logger.warn(`短链展开失败，无法确定内容 ID，跳过该链接: ${link.url}`);
+                // 分清两种失败：根本没跳走 vs 跳到了不支持的内容类型（如小游戏 toy 页、商城页）
+                if (finalUrl === link.url) {
+                    logger.warn(`短链展开失败，无法确定内容 ID，跳过该链接: ${link.url}`);
+                } else {
+                    logger.warn(`短链展开到的目标不受支持，跳过该链接: ${link.url} -> ${finalUrl}`);
+                }
                 continue;
             }
             finalLink = resolved[0];

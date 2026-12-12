@@ -178,13 +178,28 @@ export function toURL(raw: string): URL | null {
     }
 }
 
+/**
+ * HTML 实体形式的终止符。
+ *
+ * 分享卡片会把整段 JSON 转义成 HTML 实体再塞进正文，于是真正的边界写作 `&quot;` 而不是 `"`：
+ *   …&quot;jumpUrl&quot;:&quot;https://bili2233.cn/xxxxxxx&quot;,&quot;preview&quot;:&quot;https://…
+ * 上面的链接本身是好的，但它后面那串卡片正文没有任何 STOP_CHARS，会被一路吞进 URL，
+ * 短链码于是变成 `xxxxxxx&quot;,&quot;preview…`，拿去请求只能得到 B 站侧 404。
+ *
+ * 所以把「实体形式的引号 / 尖括号」当作终止符写进扫描正则——被吞掉的是链接后面的正文，
+ * 不是链接自己。用终止符而不是事后裁剪，才能让同一段转义正文里的多条 URL 各自成匹配。
+ * `&amp;` 故意不列入：它在查询串里是合法的 `&`（`?a=1&amp;b=2`），只有 `&amp;quot;`
+ * 这种被转义过的引号才算边界；尾部 `(?![a-zA-Z0-9])` 放过 `&quotient=1` 之类参数名。
+ */
+const ENTITY_STOP = `&(?:amp;)?(?:quot|apos|lt|gt|nbsp|#0*3[49]|#[xX]0*2[27])(?:;|(?![a-zA-Z0-9]))`;
+
 // 候选 URL 的终止字符：空白、引号、尖括号、反引号，以及所有非 ASCII 字符（中文、日文、emoji、中文标点）
 // 链接后面经常紧跟中文说明文字（如“…/abc123链接分享”），这里必须在那里截断，否则 ID 会被污染
 const STOP_CHARS = `\\s"'<>\`\\u0080-\\uffff`;
-const SCHEME_URL = new RegExp(`https?:\\/\\/[^${STOP_CHARS}]+`, 'gi');
+const SCHEME_URL = new RegExp(`https?:\\/\\/(?:(?!${ENTITY_STOP})[^${STOP_CHARS}])+`, 'gi');
 const HOST_LABEL = `[a-z0-9](?:[a-z0-9-]*[a-z0-9])?`;
 const BARE_URL = new RegExp(
-    `(?<![\\w.@/:-])(?:${HOST_LABEL}\\.)+[a-z]{2,}(?::\\d{1,5})?(?:[/?#][^${STOP_CHARS}]*)?`,
+    `(?<![\\w.@/:-])(?:${HOST_LABEL}\\.)+[a-z]{2,}(?::\\d{1,5})?(?:[/?#](?:(?!${ENTITY_STOP})[^${STOP_CHARS}])*)?`,
     'gi',
 );
 

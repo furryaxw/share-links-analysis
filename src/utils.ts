@@ -311,7 +311,24 @@ export async function expandShortLink(
 
         if (proxy) reqOptions.proxyAgent = proxy;
         if (cookie) reqOptions.headers['Cookie'] = cookie;
-        const response = await ctx.http(shortUrl, reqOptions);
+
+        // 纯网络级失败（DNS/连接/TLS，没有 response）多是偶发抖动，重试一次基本能救回；
+        // 4xx/5xx 已经拿到响应了，重试没有意义。
+        const requestOnce = async () => {
+            let lastError: any;
+            for (let attempt = 1; attempt <= 2; attempt++) {
+                try {
+                    return await ctx.http(shortUrl, reqOptions);
+                } catch (e: any) {
+                    lastError = e;
+                    if (e?.response) break;
+                    if (attempt === 1) await new Promise(r => setTimeout(r, 300));
+                }
+            }
+            throw lastError;
+        };
+
+        const response = await requestOnce();
 
         // 策略 1: Fetch 标准重定向
         if (response.url && response.url !== shortUrl) {
@@ -343,7 +360,9 @@ export async function expandShortLink(
 
     } catch (e: any) {
         // 发生网络异常或 4xx/5xx 时，保留 Error 级日志以供排查
-        logger.error(`[Expand] 请求异常 ${shortUrl}: ${e.message}`);
+        // e.cause 里才是真正的原因（ENOTFOUND / ECONNRESET / 证书错误…），只打 e.message 等于没线索
+        const cause = e?.cause?.code || e?.cause?.message || '';
+        logger.error(`[Expand] 请求异常 ${shortUrl}: ${e.message}${cause ? ` (cause: ${cause})` : ''}`);
 
         if (e.response) {
             const location = getLocation(e.response.headers);
