@@ -2,7 +2,8 @@
 
 import {Context, Session} from 'koishi';
 import {Link, ParsedInfo, PluginConfig} from '../types';
-import {escapeHtml, expandShortLink, numeral} from '../utils';
+import {escapeHtml, expandShortLink, getParamCI, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls, toURL} from '../domains';
 
 export const name = "netease";
 
@@ -22,60 +23,89 @@ function createNeteaseAudioFile(songId: string, url: string): { type: 'audio', u
     return cacheKey ? {type: 'audio', url, cacheKey} : {type: 'audio', url};
 }
 
-// 匹配分享出来的网易云音乐单曲链接
-const linkRules = [
-    {
-        pattern: /(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)*music\.163\.com\/(?:m\/)?(?:#\/)?(?:song|song\/media\/outer\/url)\?[^"'\s]*?\bid=(\d+)/gi,
-        type: "song" as const,
-    },
-    {
-        pattern: /(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)*music\.163\.com\/(?:m\/)?(?:#\/)?program\?[^"'\s]*?\bid=(\d+)/gi,
-        type: "program" as const,
-    },
-    {
-        pattern: /(?:https?:\/\/)?163cn\.tv\/\w+/gi,
-        type: "short" as const, // 如果有短链的需求，预留短链处理
-    }
+// 本平台的域名等效关系
+// 分享出来的链接有 y.music.163.com、3.music.163.com 等各种子域，短链在 163cn.tv 上
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'music.163.com',
+    subdomains: 'any',
+    short: ['163cn.tv'],
+};
+
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
+
+/**
+ * 网易云的歌曲页有 /song?id=… 与 /#/song?id=… 两种写法，把两者归一成“路由 + 查询”。
+ */
+function routeAndQuery(url: URL): { route: string; query: URLSearchParams } {
+    const source = url.hash.length > 1 ? url.hash.slice(1) : `${url.pathname}${url.search}`;
+    const cut = source.indexOf('?');
+    const route = (cut >= 0 ? source.slice(0, cut) : source).replace(/\/+$/, '') || '/';
+    return {route, query: new URLSearchParams(cut >= 0 ? source.slice(cut + 1) : '')};
+}
+
+const routeRules = [
+    // 单曲：/song、/m/song，以及外链试听 /song/media/outer/url
+    {pattern: /^\/(?:m\/)?song(?:\/media\/outer\/url)?$/i, type: 'song'},
+    // 电台节目：/program
+    {pattern: /^\/(?:m\/)?program$/i, type: 'program'},
 ];
 
+function canonicalUrl(type: string, id: string): string {
+    return type === 'program'
+        ? `https://music.163.com/program?id=${id}`
+        : `https://music.163.com/song?id=${id}`;
+}
+
+/** 从一条已确认属于本平台的链接里取出 ID，取不到返回 null */
+function parseNeteaseLink(url: URL): Link | null {
+    const {route, query} = routeAndQuery(url);
+    const id = getParamCI(query, 'id');
+    if (!id || !/^\d+$/.test(id)) return null;
+    for (const rule of routeRules) {
+        if (rule.pattern.test(route)) {
+            return {platform: name, type: rule.type, id, url: canonicalUrl(rule.type, id)};
+        }
+    }
+    return null;
+}
+
+/**
+ * 在文本中匹配网易云音乐链接
+ *
+ * 短链的码是一次性分享码，绝不能进 id/缓存键，所以短链必须在 match 里展开成歌曲 ID
+ * 后才产出 Link；展不开就不产出。
+ */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
-    const initialLinks: Link[] = [];
-
-    for (const rule of linkRules) {
-        let m;
-        rule.pattern.lastIndex = 0;
-        while ((m = rule.pattern.exec(content)) !== null) {
-            const id = rule.type === 'short' ? m[0] : m[1];
-            const url = rule.type === 'short' ? m[0] : `https://music.163.com/song?id=${id}`;
-            initialLinks.push({platform: name, type: rule.type, id, url});
-        }
-    }
 
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    for (const link of initialLinks) {
-        let finalLink = link;
-        if (link.type === 'short') {
-            const finalUrl = await expandShortLink(ctx, link.url, config, logger, proxy);
+    for (const {resolution, url} of scanPlatformUrls(content, name)) {
+        let link: Link | null;
 
-            const idMatch = finalUrl.match(/\bid=(\d+)/);
-            if (idMatch) {
-                finalLink = {
-                    platform: name,
-                    type: 'song',
-                    id: idMatch[1],
-                    url: `https://music.163.com/song?id=${idMatch[1]}`
-                };
+        if (resolution.kind === 'short') {
+            const finalUrl = await expandShortLink(ctx, url.toString(), config, logger, proxy);
+            const target = toURL(finalUrl);
+            link = target ? parseNeteaseLink(target) : null;
+            if (!link) {
+                logger.warn(`短链展开失败，无法确定歌曲 ID，跳过该链接: ${url}`);
+                continue;
             }
+        } else {
+            link = parseNeteaseLink(url);
+            if (!link) continue;
         }
 
-        const key = `${finalLink.type}:${finalLink.id}`;
+        const key = `${link.type}:${link.id}`;
         if (!seen.has(key)) {
             seen.add(key);
-            results.push(finalLink);
+            results.push(link);
         }
     }
     return results;

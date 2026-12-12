@@ -3,6 +3,7 @@
 import {Context, h, Session} from 'koishi';
 import {FileInfo, Link, ParsedInfo, PluginConfig} from '../types';
 import {escapeHtml, expandShortLink, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls} from '../domains';
 
 export const name = "twitter";
 
@@ -20,55 +21,61 @@ function createTwitterVideoFile(url: string): FileInfo {
     return cacheKey ? {type: 'video', url, cacheKey} : {type: 'video', url};
 }
 
-const linkRules = [
-    {
-        pattern: /https?:\/\/(?:www\.)?(?:twitter\.com|x\.com|mobile\.twitter\.com)\/[a-zA-Z0-9_]+\/status\/(\d+)\b/gi,
-        type: "tweet" as const,
-    },
-    {
-        pattern: /https?:\/\/t\.co\/([a-zA-Z0-9]+)\b/gi,
-        type: "short" as const,
-    }
-];
+// 本平台的域名等效关系
+// 分享出来的主要是 x.com，老域名 twitter.com 仍在使用，移动端是 mobile.twitter.com；
+// t.co 是推特自己的短链服务，展开后才是带 status 的真实地址
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'x.com',
+    aliases: ['twitter.com'],
+    subdomains: ['www', 'mobile'],
+    short: ['t.co'],
+};
+
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
+
+/** 推文长链的形态：/<screen_name>/status/<数字 id> */
+const TWEET_PATH = /\/[a-zA-Z0-9_]+\/status\/(\d+)\b/i;
+const TWEET_IN_RESOLVED = /status\/(\d+)\b/i;
+
+function tweetLink(tweetId: string): Link {
+    return {platform: name, type: 'tweet', id: tweetId, url: `https://x.com/i/status/${tweetId}`};
+}
 
 /**
  * 在文本中匹配 Twitter/X 链接
+ *
+ * t.co 的码是一次性短码，绝不能进 id/缓存键；展开失败就不产出 Link。
  */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
-    const initialLinks: Link[] = [];
-
-    for (const rule of linkRules) {
-        let m;
-        rule.pattern.lastIndex = 0;
-        while ((m = rule.pattern.exec(content)) !== null) {
-            const id = m[2] || m[1];
-            const url = rule.type === 'short' ? `https://t.co/${id}` : `https://x.com/i/status/${id}`;
-            initialLinks.push({platform: name, type: rule.type, id, url});
-        }
-    }
 
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    for (const link of initialLinks) {
-        let finalLink = link;
+    for (const {resolution, url} of scanPlatformUrls(content, name)) {
+        let tweetId: string | null;
 
-        if (link.type === 'short') {
-            const finalUrl = await expandShortLink(ctx, link.url, config, logger, proxy);
-            const match = /status\/(\d+)/.exec(finalUrl);
-            if (match) {
-                finalLink = {platform: name, type: 'tweet', id: match[1], url: `https://x.com/i/status/${match[1]}`};
+        if (resolution.kind === 'short') {
+            const finalUrl = await expandShortLink(ctx, url.toString(), config, logger, proxy);
+            tweetId = TWEET_IN_RESOLVED.exec(finalUrl)?.[1] ?? null;
+            if (!tweetId) {
+                logger.warn(`t.co 短链展开失败，无法确定推文 ID，跳过该链接: ${url}`);
+                continue;
             }
+        } else {
+            tweetId = TWEET_PATH.exec(url.pathname)?.[1] ?? null;
         }
 
-        const key = `${finalLink.type}:${finalLink.id}`;
-        if (!seen.has(key)) {
-            seen.add(key);
-            results.push(finalLink);
-        }
+        if (!tweetId || seen.has(tweetId)) continue;
+        seen.add(tweetId);
+        results.push(tweetLink(tweetId));
     }
+
     return results;
 }
 

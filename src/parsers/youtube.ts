@@ -2,7 +2,8 @@
 
 import {Context, Session} from 'koishi';
 import {Link, ParsedInfo, PluginConfig} from '../types';
-import {escapeHtml, numeral} from '../utils';
+import {escapeHtml, getParamCI, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls} from '../domains';
 
 export const name = "youtube";
 
@@ -22,41 +23,69 @@ export function getFileCacheKey(url: string, linkId?: string): string | null {
     return `youtube:${linkId}:itag:${extractYoutubeItag(url)}`;
 }
 
-// 匹配规则
-const linkRules = [
-    {
-        pattern: /https?:\/\/(?:www\.|m\.)?youtube\.com\/watch\?[^"'\s]*?\bv=([\w-]{11})/gi,
-        type: "video" as const,
-    },
-    {
-        pattern: /https?:\/\/youtu\.be\/([\w-]{11})/gi,
-        type: "video" as const,
-    },
-    {
-        pattern: /https?:\/\/(?:www\.|m\.)?youtube\.com\/shorts\/([\w-]{11})/gi,
-        type: "shorts" as const,
-    },
-    {
-        pattern: /https?:\/\/(?:www\.|m\.)?youtube\.com\/(?:v|embed)\/([\w-]{11})/gi,
-        type: "video" as const,
-    }
-];
+// 本平台的域名等效关系
+// 分享出来的有 www.youtube.com、m.youtube.com，短链是 youtu.be（路径本身就是视频 ID）
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'youtube.com',
+    subdomains: ['www', 'm'],
+    short: ['youtu.be'],
+};
 
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
+
+const VIDEO_ID = /^[\w-]{11}$/;
+
+function videoLink(id: string, type: 'video' | 'shorts'): Link {
+    return {platform: name, type, id, url: `https://www.youtube.com/watch?v=${id}`};
+}
+
+/** 长链只从路径里取 ID：/watch?v=、/shorts/、/embed/、/v/ */
+function parseYoutubeLink(url: URL): Link | null {
+    const segments = url.pathname.split('/').filter(Boolean);
+    // 路径关键字按旧版语义大小写不敏感；视频 ID 本身区分大小写，不能跟着小写化
+    const head = segments[0]?.toLowerCase();
+
+    if (head === 'watch') {
+        const id = getParamCI(url.searchParams, 'v');
+        return id && VIDEO_ID.test(id) ? videoLink(id, 'video') : null;
+    }
+    if (head === 'shorts' && segments[1] && VIDEO_ID.test(segments[1])) {
+        return videoLink(segments[1], 'shorts');
+    }
+    if ((head === 'v' || head === 'embed') && segments[1] && VIDEO_ID.test(segments[1])) {
+        return videoLink(segments[1], 'video');
+    }
+    return null;
+}
+
+/**
+ * 在文本中匹配 YouTube 链接
+ *
+ * youtu.be 的短链把 ID 放在路径上，不需要发请求展开。
+ */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
 
-    for (const rule of linkRules) {
-        let match;
-        rule.pattern.lastIndex = 0;
-        while ((match = rule.pattern.exec(content)) !== null) {
-            const id = match[1];
-            const key = `${rule.type}:${id}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            results.push({platform: name, type: rule.type, id, url: `https://www.youtube.com/watch?v=${id}`});
+    for (const {resolution, url} of scanPlatformUrls(content, name)) {
+        let link: Link | null;
+
+        if (resolution.kind === 'short') {
+            const id = url.pathname.split('/').filter(Boolean)[0];
+            link = id && VIDEO_ID.test(id) ? videoLink(id, 'video') : null;
+        } else {
+            link = parseYoutubeLink(url);
         }
+
+        if (!link || seen.has(link.id)) continue;
+        seen.add(link.id);
+        results.push(link);
     }
+
     return results;
 }
 

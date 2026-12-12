@@ -19,6 +19,7 @@ returns enriched content: extracted media, metadata, and downloads.
 | `src/core.ts`  | Parser registry: assembles `ParserModule[]`, dispatches link resolution       |
 | `src/types.ts` | All TS types; extends Koishi module declarations (`ctx.puppeteer`, DB tables) |
 | `src/utils.ts` | Cookie sync, file download/cache, result sending, proxy, admin checks         |
+| `src/domains.ts` | Platform domain-equivalence registry (`registerHostSpec` / `scanPlatformUrls`) |
 
 ### Parser Plugins (`src/parsers/`)
 
@@ -32,6 +33,18 @@ Each platform parser implements `ParserModule`:
 
 - `match(content)` returns `Link[]` and detects relevant URLs in a message.
 - `process(ctx, config, link, session)` returns `ParsedInfo | null`.
+- A migrated parser registers its own domains in its `init()` hook with `registerHostSpec({platform: name, canonical, aliases?, subdomains?, short?})`,
+  then detects links with `scanPlatformUrls(content, name)` and reads the ID from the **path only** — no host literals in
+  its regexes. Adding a short/alias domain is a one-line change in that parser.
+- Path and query matching is **case-insensitive**, matching the pre-migration regexes (they all carried the `i` flag).
+  Hosts are already lowercased by the URL parser, so this only concerns path keywords and parameter names: write path
+  regexes with the `i` flag (or compare `toLowerCase()`d segments) and read detection-critical parameters with
+  `getParamCI()` from `utils.ts` instead of `URLSearchParams.get()`. Keep resource IDs untouched — YouTube/Bilibili IDs
+  are case-sensitive. Note that under `i` the old BV charset `[1-9A-HJ-NP-Za-km-z]` really means `[1-9A-Za-z]`, because
+  the ranges merge (`A-K ∪ J-N ∪ P-Z = A-Z`); dropping the flag silently narrows it.
+- The registry starts empty: `init()` is what fills it. `core.init()` runs on `ready` and flips `isParserReady()`;
+  until then the plugin is intentionally inert — the message middleware and `resolveLinks()` return early instead of
+  matching without domains. Do not add a fallback that parses before `init` completes.
 
 Platforms: Bilibili, Xiaohongshu, Twitter/X, Xiaoheihe, YouTube, Netease Music, QQ Music, Kugou Music, GitHub.
 
@@ -129,5 +142,6 @@ different filesystem mounts.
 ## Adding a New Platform Parser
 
 1. Create `src/parsers/<platform>.ts` implementing `ParserModule`.
-2. Register it in `src/core.ts` `parsers` array.
-3. Rebuild with `npx tsc`.
+2. Register its domains inside its `init()` hook with `registerHostSpec(...)`, and match links via `scanPlatformUrls(content, name)`.
+3. Register it in `src/core.ts` `parsers` array.
+4. Rebuild with `npx tsc`.

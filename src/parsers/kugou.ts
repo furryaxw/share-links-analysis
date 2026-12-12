@@ -1,8 +1,9 @@
 // src/parsers/kugou.ts
 
-import {Context, Session} from 'koishi';
+import {Context, Logger, Session} from 'koishi';
 import {Link, ParsedInfo, PluginConfig} from '../types';
 import {escapeHtml, expandShortLink} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls, toURL} from '../domains';
 
 export const name = "kugou";
 
@@ -21,95 +22,121 @@ function createKugouAudioFile(songHash: string, url: string): { type: 'audio', u
     return cacheKey ? {type: 'audio', url, cacheKey} : {type: 'audio', url};
 }
 
-const linkRules = [
-    {
-        // 匹配网页版/移动版常规链接中明文携带的 hash
-        pattern: /(?:https?:\/\/)?(?:www\.|m\.)?kugou\.com\/[^"'\s]*?[?&#]hash=([a-fA-F0-9]{32})\b/gi,
-        type: "song" as const,
-    },
-    {
-        // 匹配 mixsong 链接
-        pattern: /(?:https?:\/\/)?(?:www\.|m\.)?kugou\.com\/mixsong\/[a-zA-Z0-9_]+\.html\b/gi,
-        type: "mixsong" as const,
-    },
-    {
-        // 匹配 share 链接
-        pattern: /(?:https?:\/\/)?(?:www\.|m\.)?kugou\.com\/share\/[a-zA-Z0-9_]+\.html\b/gi,
-        type: "share" as const,
-    },
-    {
-        // 匹配酷狗纯短链
-        pattern: /(?:https?:\/\/)?(?:t\d\.|k\.)kugou\.com\/[a-zA-Z0-9_]+\b/gi,
-        type: "short" as const,
-    }
-];
+// 本平台的域名等效关系
+// 短链挂在 kugou.com 的子域上（t1.kugou.com、k.kugou.com 这类），所以这里只登记主域
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'kugou.com',
+    subdomains: 'any',
+};
 
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
+
+/** 短链子域：路径本身就是分享码（t1..t9 / k），子域大小写由 URL 解析器归一，这里再兜一层 */
+function isShortSub(sub: string): boolean {
+    const lower = (sub || '').toLowerCase();
+    return lower === 'k' || /^t\d+$/.test(lower);
+}
+
+/** 只有这两类页面值得抓 HTML 找 hash */
+const PAGE_PATH = /^\/(?:mixsong|share)\/[a-zA-Z0-9_]+\.html$/i;
+const HASH_IN_TEXT = /\bhash=([a-fA-F0-9]{32})\b/i;
+const HASH_IN_HTML = [/"hash":"([a-fA-F0-9]{32})"/i, /hash=([a-fA-F0-9]{32})/i];
+
+function songLink(hash: string): Link {
+    return {platform: name, type: 'song', id: hash, url: `https://www.kugou.com/song/#hash=${hash}`};
+}
+
+/** 抓页面（share 页要先跟随一次 mixsong）再从 HTML 里抽出 32 位 hash */
+async function fetchHashFromPage(
+    ctx: Context,
+    config: PluginConfig,
+    logger: Logger,
+    proxy: string | undefined,
+    pageUrl: string
+): Promise<string | null> {
+    const reqOptions: any = {headers: {'User-Agent': config.userAgent}};
+    if (proxy) reqOptions.proxyAgent = proxy;
+
+    try {
+        let currentUrl = pageUrl;
+        let html: any = await ctx.http.get(currentUrl, reqOptions);
+
+        // 兼容 share 页面：它自身的 DOM 可能不含目标数据，需要二次拉取 mixsong
+        if (currentUrl.includes('/share/')) {
+            const mixsongMatch = String(html).match(/https?:\/\/(?:www\.)?kugou\.com\/mixsong\/\w+\.html/i);
+            if (mixsongMatch) {
+                currentUrl = mixsongMatch[0];
+                html = await ctx.http.get(currentUrl, reqOptions);
+            }
+        }
+
+        const text = String(html);
+        for (const pattern of HASH_IN_HTML) {
+            const match = pattern.exec(text);
+            if (match) return match[1];
+        }
+    } catch (e: any) {
+        logger.warn(`提取酷狗页面 Hash 失败: ${pageUrl} | ${e?.message || e}`);
+    }
+    return null;
+}
+
+/** 把一条已确认属于本平台的链接还原成 song|hash；还原不出来返回 null */
+async function toSongLink(
+    ctx: Context,
+    config: PluginConfig,
+    logger: Logger,
+    proxy: string | undefined,
+    rawUrl: string
+): Promise<Link | null> {
+    const url = toURL(rawUrl);
+    if (!url) return null;
+
+    // 1. 链接里明文带 hash
+    const inline = HASH_IN_TEXT.exec(`${url.search}${url.hash}`);
+    if (inline) return songLink(inline[1]);
+
+    // 2. mixsong / share 页面：hash 只存在于页面 HTML 里
+    if (!PAGE_PATH.test(url.pathname.replace(/\/+$/, ''))) return null;
+    const pageHash = await fetchHashFromPage(ctx, config, logger, proxy, url.toString());
+    return pageHash ? songLink(pageHash) : null;
+}
+
+/**
+ * 在文本中匹配酷狗音乐链接
+ *
+ * 短链的码是一次性分享码，绝不能进 id/缓存键；所以和 B 站一样在这一层就把短链
+ * 还原成 32 位 hash（展不开就抓页面），还原不出来就不产出 Link。
+ */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
-    const initialLinks: Link[] = [];
-
-    // 1. 正则粗匹配
-    for (const rule of linkRules) {
-        let m;
-        rule.pattern.lastIndex = 0;
-        while ((m = rule.pattern.exec(content)) !== null) {
-            const id = rule.type === 'song' ? m[1] : m[0];
-            const url = m[0].startsWith('http') ? m[0] : `https://${m[0]}`;
-            initialLinks.push({platform: name, type: rule.type, id, url});
-        }
-    }
 
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    // 2. 深入处理各种非直接 hash 类型的链接
-    for (const link of initialLinks) {
-        let finalLink = link;
+    for (const {resolution, url} of scanPlatformUrls(content, name)) {
+        let targetUrl = url.toString();
 
-        // 如果不是直接命中 song (即 url 没带 hash 参数)，则必须发请求拿 HTML
-        if (link.type !== 'song') {
-            let finalUrl = link.url;
-
-            if (link.type === 'short') {
-                finalUrl = await expandShortLink(ctx, link.url, config, logger, proxy);
-            }
-
-            // 先尝试是否能直接在跳转后的 URL 里摘到 hash
-            let hashMatch = finalUrl.match(/hash=([a-fA-F0-9]{32})/i);
-
-            if (hashMatch) {
-                finalLink = {platform: name, type: 'song', id: hashMatch[1], url: finalUrl};
-            } else {
-                try {
-                    const reqOptions = {headers: {'User-Agent': config.userAgent}};
-                    let html = await ctx.http.get(finalUrl, reqOptions);
-
-                    // 兼容 share 页面：它自身的 DOM 可能不含目标数据，需要二次拉取 mixsong
-                    if (link.type === 'share' || finalUrl.includes('/share/')) {
-                        const mixsongMatch = html.match(/https?:\/\/(?:www\.)?kugou\.com\/mixsong\/\w+\.html/i);
-                        if (mixsongMatch) {
-                            finalUrl = mixsongMatch[0];
-                            html = await ctx.http.get(finalUrl, reqOptions);
-                        }
-                    }
-
-                    // 暴力提取页面中的 32 位 Hash (不再去提取多余的 album_id)
-                    hashMatch = html.match(/"hash":"([a-fA-F0-9]{32})"/i) || html.match(/hash=([a-fA-F0-9]{32})/i);
-                    if (hashMatch) {
-                        finalLink = {platform: name, type: 'song', id: hashMatch[1], url: finalUrl};
-                    }
-                } catch (e) {
-                    logger.warn(`提取酷狗页面 Hash 失败: ${finalUrl}`);
-                }
-            }
+        // 短链子域：先展开，再按长链规则还原
+        if (isShortSub(resolution.sub)) {
+            targetUrl = await expandShortLink(ctx, targetUrl, config, logger, proxy);
         }
 
-        // 3. 严格去重与入队：只要没拿到 32 位合法 Hash，就不往后丢
-        const key = `${finalLink.type}:${finalLink.id}`;
-        if (!seen.has(key) && finalLink.type === 'song') {
+        const link = await toSongLink(ctx, config, logger, proxy, targetUrl);
+        if (!link) {
+            logger.debug(`未能还原出酷狗歌曲 Hash，跳过该链接: ${url}`);
+            continue;
+        }
+
+        const key = `${link.type}:${link.id}`;
+        if (!seen.has(key)) {
             seen.add(key);
-            results.push(finalLink);
+            results.push(link);
         }
     }
     return results;

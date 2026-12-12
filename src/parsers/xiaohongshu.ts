@@ -5,9 +5,18 @@ import {FileInfo, Link, ParsedInfo, PluginConfig, XhsInitialState, XhsNoteVideo}
 // @ts-ignore
 import {Cookie, Page} from 'puppeteer';
 import {load} from 'cheerio';
-import {escapeHtml, getCookie, numeral} from '../utils';
+import {escapeHtml, getCookie, getParamCI, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls} from '../domains';
 
 export const name = "xiaohongshu";
+
+// 本平台的域名等效关系
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'xiaohongshu.com',
+    subdomains: ['www'],
+    short: ['xhslink.com', 'xhslink.cn'],
+};
 
 export function getFileCacheKey(url: string, noteId?: string): string | null {
     try {
@@ -23,64 +32,75 @@ function createXhsVideoFile(noteId: string, url: string): FileInfo {
     return cacheKey ? {type: 'video', url, cacheKey} : {type: 'video', url};
 }
 
-const linkRules = [
-    {
-        pattern: /(?:https?:\/\/)?www\.xiaohongshu\.com\/discovery\/item\/([a-zA-Z0-9_-]+)(?:[^"'\s]*)/gi,
-        type: "discovery" as const,
-    },
-    {
-        pattern: /(?:https?:\/\/)?www\.xiaohongshu\.com\/explore\/([a-zA-Z0-9_-]+)(?:[^"'\s]*)/gi,
-        type: "explore" as const,
-    },
-    {
-        pattern: /(?:https?:\/\/)?xhslink\.(?:com|cn)\/(?:\w\/)?([a-zA-Z0-9]+)\b/gi,
-        type: "short" as const,
-    },
-];
+// 域名（含 www 与短链域）统一由 domains.ts 做等效判定，这里只看路径取 ID。
+// 短链路径的形态不做假设（见过 /AbCdEf 与 /a/AbCdEf），整条路径原样交给短链展开。
 
 /**
  * 在文本中匹配小红书链接 (长链接或短链接)
+ *
+ * 短链的码是一次性分享码（同一条笔记每次分享都不同），绝不能进 id/缓存键，
+ * 所以短链必须在 match 里展开成笔记 id 后才产出 Link；展不开就不产出。
  */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
-    const initialLinks: Link[] = [];
+    const directLinks: Link[] = [];
+    const shortUrls: string[] = [];
 
-    for (const {pattern, type} of linkRules) {
-        let m;
-        pattern.lastIndex = 0;
-        while ((m = pattern.exec(content)) !== null) {
-            const idPart = m[1];
-            if (!idPart) continue;
-            const cleanId = idPart.split('?')[0];
-            let url = m[0];
-            if (!url.startsWith('http')) {
-                url = `https://${url}`;
-            }
-            // 分享链接的追踪参数不进入后续请求、日志与去重键
-            url = buildNoteUrl(url, parseNoteLink(url).xsecToken);
-            initialLinks.push({platform: name, type, id: cleanId, url});
+    for (const {resolution, url} of scanPlatformUrls(content, name)) {
+        const path = url.pathname.replace(/\/+$/, '') || '/';
+
+        if (resolution.kind === 'short') {
+            if (path === '/') continue;
+            shortUrls.push(url.toString());
+            continue;
         }
+
+        // 长链：/explore/<id> 与 /discovery/item/<id>
+        const parsed = parseNoteLink(url.toString());
+        if (!parsed.noteId) continue;
+        directLinks.push({
+            platform: name,
+            type: /^\/discovery\/item\//i.test(path) ? 'discovery' : 'explore',
+            id: parsed.noteId,
+            // 分享链接的追踪参数不进入后续请求、日志与去重键
+            url: buildNoteUrl(url.toString(), parsed.xsecToken),
+        });
     }
 
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    for (const link of initialLinks) {
-        let finalLink = link;
+    const links = [...directLinks];
 
-        if (link.type === 'short') {
-            // 短链只需第一跳的 Location，里面带着笔记地址与 xsec_token
-            const resolved = await resolveShareLink(ctx, link.url, config, logger, proxy);
-            if (resolved.noteId) {
-                finalLink = {platform: name, type: 'explore', id: resolved.noteId, url: resolved.noteUrl};
+    for (const shortUrl of shortUrls) {
+        // 短链只需第一跳的 Location，里面带着笔记地址与 xsec_token
+        const resolved = await resolveShareLink(ctx, shortUrl, config, logger, proxy);
+        let noteId = resolved.noteId;
+        let noteUrl = resolved.noteUrl;
+        let xsecToken = resolved.xsecToken;
+
+        if (!noteId) {
+            // 与 process 里同一套兜底：Node 侧拿不到跳转目标时交给浏览器跟随
+            try {
+                const followed = await followShortLink(ctx, config, logger, shortUrl);
+                noteId = followed.noteId;
+                noteUrl = followed.noteUrl;
+                xsecToken = followed.xsecToken ?? xsecToken;
+            } catch (error: any) {
+                logger.warn(`短链展开失败，无法确定笔记 ID，跳过该链接: ${shortUrl} | ${error?.message || error}`);
             }
         }
 
-        const key = `${finalLink.type}:${finalLink.id}`;
+        if (!noteId) continue;
+        links.push({platform: name, type: 'explore', id: noteId, url: buildNoteUrl(noteUrl, xsecToken)});
+    }
+
+    for (const link of links) {
+        const key = `${link.type}:${link.id}`;
         if (!seen.has(key)) {
             seen.add(key);
-            results.push(finalLink);
+            results.push(link);
         }
     }
     return results;
@@ -204,8 +224,8 @@ function parseNoteLink(url: string): { noteId?: string; xsecToken?: string } {
     try {
         const parsed = new URL(url.replace(/&amp;/g, '&'));
         return {
-            noteId: parsed.pathname.match(/\/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/)?.[1],
-            xsecToken: parsed.searchParams.get('xsec_token') || undefined,
+            noteId: parsed.pathname.match(/\/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/i)?.[1],
+            xsecToken: getParamCI(parsed.searchParams, 'xsec_token') || undefined,
         };
     } catch (e) {
         // 不是标准 URL 时按未解析处理
@@ -318,6 +338,7 @@ async function followShortLink(ctx: Context, config: PluginConfig, logger: Logge
 }
 
 export async function init(ctx: Context, config: PluginConfig) {
+    registerHostSpec(hostSpec);
     ctx.on('dispose', () => {
         transportPage?.close().catch(() => undefined);
         transportPage = null;
@@ -392,22 +413,17 @@ export async function process(ctx: Context, config: PluginConfig, link: Link, se
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    // 步骤一：解析笔记地址（短链会解析出带 xsec_token 的真实笔记地址）
+    // 步骤一：解析笔记地址
+    // 短链已在 match() 里展开成带 xsec_token 的笔记长链，这里拿到的必然是笔记地址，
+    // 因此不再需要浏览器跟随兜底（展开失败根本进不到 process）
     const resolved = await resolveShareLink(ctx, link.url, config, logger, proxy);
-    let noteId = resolved.noteId ?? link.id;
-    let xsecToken = resolved.xsecToken;
+    const noteId = resolved.noteId ?? link.id;
+    const xsecToken = resolved.xsecToken;
     let noteUrl = resolved.noteUrl;
 
     // 步骤二：取笔记页 HTML 并解析页面数据
     let responseHtml: string;
     try {
-        if (!resolved.noteId) {
-            // Node 侧拿不到跳转目标时交给浏览器跟随短链跳转
-            const followed = await followShortLink(ctx, config, logger, link.url);
-            noteUrl = followed.noteUrl;
-            noteId = followed.noteId ?? noteId;
-            xsecToken = followed.xsecToken ?? xsecToken;
-        }
         // 请求与 sourceUrl 都只保留笔记地址与 xsec_token，不带分享链接的追踪参数
         noteUrl = buildNoteUrl(noteUrl, xsecToken);
         logger.debug(`正在获取小红书笔记页: ${noteUrl}`);

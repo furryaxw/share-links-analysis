@@ -413,6 +413,19 @@ export function unescapeHtml(str: string): string {
         .replace(/&amp;/g, '&');
 }
 
+/**
+ * 按大小写不敏感的方式取查询参数。
+ */
+export function getParamCI(params: URLSearchParams, name: string): string | null {
+    const direct = params.get(name);
+    if (direct !== null) return direct;
+    const lower = name.toLowerCase();
+    for (const [key, value] of params) {
+        if (key.toLowerCase() === lower) return value;
+    }
+    return null;
+}
+
 export function getProxyAgent(proxy: string | undefined, url: string): HttpAgent | HttpsAgent | undefined {
     if (!proxy) return undefined;
 

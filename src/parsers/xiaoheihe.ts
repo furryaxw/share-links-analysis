@@ -3,7 +3,8 @@
 import {createHash, randomBytes} from 'crypto';
 import {Context, h, Session} from 'koishi';
 import {Link, ParsedInfo, PluginConfig, XiaoHeiHeLink, XiaoHeiHeTreeResponse} from '../types';
-import {escapeHtml, numeral} from '../utils';
+import {escapeHtml, getParamCI, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls} from '../domains';
 
 export const name = "xiaoheihe";
 
@@ -21,34 +22,56 @@ function createXiaoHeiheVideoFile(linkId: string, url: string): { type: 'video',
     return cacheKey ? {type: 'video', url, cacheKey} : {type: 'video', url};
 }
 
-const linkRules = [
-    {
-        pattern: /(?:https?:\/\/)?(?:[\w-]+\.)?xiaoheihe\.cn\/v3\/bbs\/app\/api\/web\/share\?[^"'\s]*?\blink_id=([a-zA-Z0-9]+)/gi,
-        type: "bbs_api" as const,
-    },
-    {
-        pattern: /(?:https?:\/\/)?(?:[\w-]+\.)?xiaoheihe\.cn\/app\/bbs\/link\/([a-zA-Z0-9]+)/gi,
-        type: "bbs" as const,
-    }
-];
+// 本平台的域名等效关系
+// 分享链接挂在若干个 xiaoheihe.cn 子域上，主域登记后子域统一按 'any' 匹配
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'xiaoheihe.cn',
+    subdomains: 'any',
+};
 
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
+
+const LINK_ID_PATH = /^\/v3\/bbs\/app\/api\/web\/share$/i;
+const BBS_PATH = /^\/app\/bbs\/link\/([a-zA-Z0-9]+)$/i;
+
+function bbsLink(id: string, type: 'bbs' | 'bbs_api'): Link {
+    return {platform: name, type, id, url: `https://www.xiaoheihe.cn/app/bbs/link/${id}`};
+}
+
+/** 从一条已确认属于本平台的链接里取出帖子 ID；取不到返回 null */
+function parseXiaoheiheLink(url: URL): Link | null {
+    const route = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (LINK_ID_PATH.test(route)) {
+        const id = getParamCI(url.searchParams, 'link_id');
+        return id && /^[a-zA-Z0-9]+$/.test(id) ? bbsLink(id, 'bbs_api') : null;
+    }
+
+    const matched = BBS_PATH.exec(route);
+    return matched ? bbsLink(matched[1], 'bbs') : null;
+}
+
+/**
+ * 在文本中匹配小黑盒链接
+ */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
 
-    for (const rule of linkRules) {
-        let match;
-        rule.pattern.lastIndex = 0;
-        while ((match = rule.pattern.exec(content)) !== null) {
-            const id = match[1];
-            if (id) {
-                const key = `${rule.type}:${id}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                results.push({platform: name, type: rule.type, id, url: `https://www.xiaoheihe.cn/app/bbs/link/${id}`});
-            }
-        }
+    for (const {url} of scanPlatformUrls(content, name)) {
+        const link = parseXiaoheiheLink(url);
+        if (!link) continue;
+
+        const key = `${link.type}:${link.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push(link);
     }
+
     return results;
 }
 

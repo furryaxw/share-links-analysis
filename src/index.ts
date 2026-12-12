@@ -1,7 +1,7 @@
 // src/index.ts
 
 import {Context, Schema, Session} from 'koishi';
-import {init, parsers, parsers_str, processLink, resolveLinks} from './core';
+import {init, isParserReady, parsers, parsers_str, processLink, resolveLinks} from './core';
 import {ParsedInfo, PluginConfig, SlaFileCache, SlaParseCache, SlaParseTimelineNode} from './types';
 import {
     buildTelemetryEndpoint,
@@ -1329,6 +1329,8 @@ export function apply(ctx: Context, config: PluginConfig) {
     }, 24 * 60 * 60 * 1000);
 
     ctx.middleware(async (session, next) => {
+        // init 完成前插件不工作（域名表由各 parser 的 init() 注册）
+        if (!isParserReady()) return next();
         if (!session.content || !session.channelId) return next();
 
         const content = session.content.replace(/\\/g, '').replace(/&amp;/g, '&');

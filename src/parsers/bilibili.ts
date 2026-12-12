@@ -3,9 +3,24 @@
 import {Context, h, Session} from 'koishi';
 import {BilibiliVideoInfo, FileInfo, Link, ParsedInfo, PluginConfig} from '../types';
 import {escapeHtml, expandShortLink, getCookie, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls} from '../domains';
 import crypto from 'crypto';
 
 export const name = "bilibili";
+
+// 本平台的域名等效关系
+// 主站 + 功能子域（live/space/t 的路径语义不同，但同属一个主域）
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'bilibili.com',
+    subdomains: ['www', 'm', 'live', 'space', 't'],
+    short: ['b23.tv', 'bili2233.cn', 'bili22.cn', 'bili23.cn', 'bili33.cn'],
+};
+
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
 
 // --- AV/BV 转换常量与算法 ---
 const TABLE = 'FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf';
@@ -145,124 +160,145 @@ async function getVideoStream(ctx: Context, aid: number, bvid: string, cid: numb
 // B站只在部分页面启用语言路径，实测支持 video、bangumi/play、space.bilibili.com。
 const localeSource = String.raw`(?:[a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?\/)?`;
 
-const linkRules = [
-    // Video: 匹配 BV/av 号
-    {
-        pattern: new RegExp(`(?:https?:\\/\\/)?(?:www\\.|m\\.)?bilibili\\.com\\/${localeSource}video\\/([aA][vV]\\d+|[bB][vV][1-9A-HJ-NP-Za-km-z]{10})\\b`, 'gi'),
-        type: "video" as const,
-    },
+// 域名（含子域与短链域）统一由 domains.ts 做等效判定，这里只看路径取 ID。
+interface PathRule {
+    pattern: RegExp;
+    type: string;
+    // 仅在该子域下生效：live. / space. / t. 的路径语义与主站不同
+    sub?: string;
+}
+
+// 全部规则沿用旧版的正则旗标 'i'：大小写不敏感的路径与 ID 完全交给 pattern 自己声明，
+// 不要在这里"收窄"——旧版 `[1-9A-HJ-NP-Za-km-z]{10}` 配上 i 旗标实际等价
+// `[1-9A-Za-z]{10}`（区分大小写的区间在 i 下合并成 A-Z），少写 i 会悄悄丢链接。
+const pathRules: PathRule[] = [
+    // Video: BV/av 号
+    {pattern: new RegExp(`^/${localeSource}video/([aA][vV]\\d+|[bB][vV][1-9A-HJ-NP-Za-km-z]{10})$`, 'i'), type: 'video'},
     // Live: 直播
-    {
-        pattern: /(?:https?:\/\/)?live\.bilibili\.com(?:\/h5)?\/(\d+)\b/gi,
-        type: "live" as const,
-    },
+    {pattern: /^(?:\/h5)?\/(\d+)$/i, type: 'live', sub: 'live'},
     // Article: 专栏 (cv号)
-    {
-        pattern: /(?:https?:\/\/)?(?:www\.|m\.)?bilibili\.com\/read\/cv(\d+)\b/gi,
-        type: "article" as const,
-    },
-    // Opus / Dynamic / t.bilibili: 动态与新版专栏
-    // 覆盖: m.bilibili.com/dynamic/, www.bilibili.com/opus/, t.bilibili.com/
-    {
-        pattern: /(?:https?:\/\/)?(?:(?:www\.|m\.)bilibili\.com\/(?:opus|dynamic)\/|t\.bilibili\.com\/)(\d+)\b/gi,
-        type: "opus" as const,
-    },
-    // Space: 个人空间 (支持 space.bilibili.com 和 bilibili.com/space)
-    {
-        pattern: new RegExp(`(?:https?:\\/\\/)?(?:space\\.bilibili\\.com\\/${localeSource}|(?:www|m)\\.bilibili\\.com\\/space\\/)(\\d+)\\b`, 'gi'),
-        type: "space" as const,
-    },
-    // Audio: 音乐 (au)
-    {
-        pattern: /(?:https?:\/\/)?(?:www|m)\.bilibili\.com\/audio\/au(\d+)\b/gi,
-        type: "audio" as const,
-    },
-    // AudioMenu: 歌单 (am)
-    {
-        pattern: /(?:https?:\/\/)?(?:www|m)\.bilibili\.com\/audio\/am(\d+)\b/gi,
-        type: "audio_menu" as const,
-    },
-    // Bangumi EP: 番剧单集
-    {
-        pattern: new RegExp(`(?:https?:\\/\\/)?(?:www|m)\\.bilibili\\.com\\/${localeSource}bangumi\\/play\\/ep(\\d+)\\b`, 'gi'),
-        type: "bangumi_ep" as const,
-    },
-    // Bangumi SS: 番剧 Season
-    {
-        pattern: new RegExp(`(?:https?:\\/\\/)?(?:www|m)\\.bilibili\\.com\\/${localeSource}bangumi\\/play\\/ss(\\d+)\\b`, 'gi'),
-        type: "bangumi_ss" as const,
-    },
-    // Bangumi MD: 媒体 ID
-    {
-        pattern: /(?:https?:\/\/)?(?:www|m)\.bilibili\.com\/bangumi\/media\/md(\d+)\b/gi,
-        type: "bangumi_md" as const,
-    },
-    // Short: 短链接 (b23.tv)
-    {
-        pattern: /(?:https?:\/\/)?b23\.tv\/([a-zA-Z0-9]+)\b/gi,
-        type: "short" as const,
-    },
+    {pattern: /^\/read\/cv(\d+)$/i, type: 'article'},
+    // Opus / Dynamic: 动态与新版专栏
+    {pattern: /^\/(?:opus|dynamic)\/(\d+)$/i, type: 'opus'},
+    {pattern: /^\/(\d+)$/i, type: 'opus', sub: 't'},
+    // Space: 个人空间（/space/<uid> 与 space.bilibili.com/<uid>）
+    {pattern: /^\/space\/(\d+)$/i, type: 'space'},
+    // space.bilibili.com/<uid> 后面常跟 /video、/dynamic 等子页，视作同一个空间
+    {pattern: new RegExp(`^/${localeSource}(\\d+)(?:/[a-zA-Z]+)*$`, 'i'), type: 'space', sub: 'space'},
+    // Audio: 音乐 (au) / 歌单 (am)
+    {pattern: /^\/audio\/au(\d+)$/i, type: 'audio'},
+    {pattern: /^\/audio\/am(\d+)$/i, type: 'audio_menu'},
+    // Bangumi: 单集 / 季 / 媒体
+    {pattern: new RegExp(`^/${localeSource}bangumi/play/ep(\\d+)$`, 'i'), type: 'bangumi_ep'},
+    {pattern: new RegExp(`^/${localeSource}bangumi/play/ss(\\d+)$`, 'i'), type: 'bangumi_ss'},
+    {pattern: /^\/bangumi\/media\/md(\d+)$/i, type: 'bangumi_md'},
 ];
+
+/** 各类资源的长链：同一 ID 无论从哪个域名或短链进来，都归一成同一个 URL */
+function canonicalUrl(type: string, id: string): string {
+    switch (type) {
+        case 'live':
+            return `https://live.bilibili.com/${id}`;
+        case 'article':
+            return `https://www.bilibili.com/read/cv${id}`;
+        case 'opus':
+            return `https://www.bilibili.com/opus/${id}`;
+        case 'space':
+            return `https://space.bilibili.com/${id}`;
+        case 'audio':
+            return `https://www.bilibili.com/audio/au${id}`;
+        case 'audio_menu':
+            return `https://www.bilibili.com/audio/am${id}`;
+        case 'bangumi_ep':
+            return `https://www.bilibili.com/bangumi/play/ep${id}`;
+        case 'bangumi_ss':
+            return `https://www.bilibili.com/bangumi/play/ss${id}`;
+        case 'bangumi_md':
+            return `https://www.bilibili.com/bangumi/media/md${id}`;
+        default:
+            return `https://www.bilibili.com/video/${id}`;
+    }
+}
 
 // 匹配独立的 BV 号 regex
 const bvPattern = /(?<![a-zA-Z0-9/])(BV[1-9A-HJ-NP-Za-km-z]{10})(?![a-zA-Z0-9])/gi;
 
+/** 从一段文本里抽出所有 B 站链接 */
+function collectLinks(content: string): Link[] {
+    const extracted: Link[] = [];
+
+    for (const {resolution, url} of scanPlatformUrls(content, name)) {
+        const path = url.pathname.replace(/\/+$/, '') || '/';
+
+        // 短链域：整条路径交给短链服务展开，不猜码的形态
+        // （b23.tv 就有 /xxxxxxx、/av123、/BV1xx… 几种，新域名以后可能再加）
+        // 这里的 id 只是内部占位，match() 会把它换成展开后的真实 ID，不会进缓存键
+        if (resolution.kind === 'short') {
+            const code = path.split('/').filter(Boolean).join('/');
+            if (code) {
+                extracted.push({platform: name, type: 'short', id: code, url: url.toString()});
+            }
+            continue;
+        }
+
+        for (const rule of pathRules) {
+            if (rule.sub && rule.sub !== resolution.sub) continue;
+            const m = rule.pattern.exec(path);
+            if (!m || !m[1]) continue;
+            let id = m[1];
+            if (rule.type === 'video' && /^[aA][vV]\d+$/.test(id)) {
+                try {
+                    id = avToBv(id);
+                } catch (e) {
+                }
+            }
+            extracted.push({platform: name, type: rule.type, id, url: canonicalUrl(rule.type, id)});
+            break;
+        }
+    }
+
+    // 消息里直接出现的裸 BV 号
+    let bvMatch: RegExpExecArray | null;
+    bvPattern.lastIndex = 0;
+    while ((bvMatch = bvPattern.exec(content)) !== null) {
+        extracted.push({
+            platform: name,
+            type: 'video',
+            id: bvMatch[1],
+            url: canonicalUrl('video', bvMatch[1]),
+        });
+    }
+
+    return extracted;
+}
+
 /**
  * 在文本中匹配B站链接
+ *
+ * 短链的码是一次性分享码（同一个视频每次分享都不同），绝不能进 id/缓存键，
+ * 所以短链必须在 match 里展开成 BV 号等真实内容 ID 后才产出 Link；展不开就不产出。
  */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
 
-    // 内部帮助函数：运行正则提取
-    function extractLinks(text: string): Link[] {
-        const extracted: Link[] = [];
-        for (const {pattern, type} of linkRules) {
-            let m;
-            pattern.lastIndex = 0;
-            while ((m = pattern.exec(text)) !== null) {
-                let id = m[1];
-                if (!id) continue;
-                if (type === 'video' && id.toLowerCase().startsWith('av')) {
-                    try {
-                        id = avToBv(id);
-                    } catch (e) {
-                    }
-                }
-                let url = m[0];
-                if (type === 'video') url = `https://www.bilibili.com/video/${id}`;
-                else if (type !== 'short' && !url.startsWith('http')) url = `https://${url}`;
-                extracted.push({platform: name, type, id, url});
-            }
-        }
-        let bvMatch;
-        bvPattern.lastIndex = 0;
-        while ((bvMatch = bvPattern.exec(text)) !== null) {
-            extracted.push({
-                platform: name,
-                type: 'video',
-                id: bvMatch[1],
-                url: `https://www.bilibili.com/video/${bvMatch[1]}`
-            });
-        }
-        return extracted;
-    }
-
-    const initialLinks = extractLinks(content);
-
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    for (const link of initialLinks) {
-        let finalLink = link;
+    for (const link of collectLinks(content)) {
+        let finalLink: Link;
 
         if (link.type === 'short') {
+            // 短链域展开后重新走一遍路径识别，只接受展开出的真实内容链接
             const finalUrl = await expandShortLink(ctx, link.url, config, logger, proxy);
-
-            if (finalUrl && !finalUrl.includes('b23.tv')) {
-                const resolvedLinks = extractLinks(finalUrl);
-                if (resolvedLinks.length > 0) finalLink = resolvedLinks[0]; // 替换为视频/动态对象
+            const resolved = collectLinks(finalUrl).filter(item => item.type !== 'short');
+            if (resolved.length === 0) {
+                logger.warn(`短链展开失败，无法确定内容 ID，跳过该链接: ${link.url}`);
+                continue;
             }
+            finalLink = resolved[0];
+        } else {
+            finalLink = link;
         }
 
         const key = `${finalLink.type}:${finalLink.id}`;

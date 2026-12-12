@@ -29,6 +29,15 @@ interface ParserModule {
 export const parsers: ParserModule[] = [Bilibili, Xiaohongshu, Twitter, Xiaoheihe, Youtube, Netease, QQMusic, Kugou, Github];
 export const parsers_str = parsers.map(p => p.name);
 
+// 各 parser 的域名表在自己的 init() 里注册，所以 init 完成前插件不工作：
+// 这期间到达的消息一律不解析（不做“先猜后补”的兜底）。
+let parserReady = false;
+
+/** init() 是否已全部完成；未完成时插件保持不工作 */
+export function isParserReady(): boolean {
+    return parserReady;
+}
+
 /**
  * 从文本中解析出所有支持的链接
  * @param content 消息内容
@@ -37,6 +46,10 @@ export const parsers_str = parsers.map(p => p.name);
  * @returns 解析出的链接对象数组
  */
 export async function resolveLinks(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
+    if (!parserReady) {
+        ctx.logger('share-links-analysis').debug('初始化未完成，暂不解析链接。');
+        return [];
+    }
     const allLinks: Link[] = [];
     for (const parser of parsers) {
         const links = await parser.match(content, ctx, config);
@@ -64,6 +77,7 @@ export async function processLink(ctx: Context, config: PluginConfig, link: Link
 }
 
 export async function init(ctx: Context, config: PluginConfig) {
+    parserReady = false;
     const promises = parsers.map(async (parser) => {
         if (typeof parser.init === 'function') {
             try {
@@ -75,6 +89,8 @@ export async function init(ctx: Context, config: PluginConfig) {
     });
 
     await Promise.all(promises);
+    // 所有 parser 的 init 都完成了，插件才开始工作
+    parserReady = true;
     return null;
 }
 

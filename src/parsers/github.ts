@@ -3,6 +3,7 @@
 import {Context, Session} from 'koishi';
 import {Link, ParsedInfo, PluginConfig} from '../types';
 import {escapeHtml, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls} from '../domains';
 
 export const name = "github";
 
@@ -22,8 +23,18 @@ interface GithubLink {
     url: string;
 }
 
-// 匹配消息中的 github.com 链接（左边界排除 api./gist. 等子域，允许 www.）
-const LINK_PATTERN = /(?<![\w.-])(?:www\.)?github\.com\/([^\s<>"'`]+)/gi;
+// 本平台的域名等效关系
+// 只认 github.com 本体与 www.github.com；api.、gist.、raw. 等子域不是可解析的内容页
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'github.com',
+    subdomains: ['www'],
+};
+
+/** 由 core.init() 在插件启动时调用，把本平台的域名表登记进等效层 */
+export async function init() {
+    registerHostSpec(hostSpec);
+}
 
 // GitHub 路径里允许出现的字符，用于在中文标点等字符处截断
 const PATH_CHARS = /[^A-Za-z0-9._~%+\-@/].*$/;
@@ -135,10 +146,8 @@ export async function match(content: string, ctx: Context, config: PluginConfig)
     const results: Link[] = [];
     const seen = new Set<string>();
 
-    LINK_PATTERN.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = LINK_PATTERN.exec(content)) !== null) {
-        const parsed = parseGithubPath(normalizePath(m[1]));
+    for (const {url} of scanPlatformUrls(content, name)) {
+        const parsed = parseGithubPath(normalizePath(url.pathname));
         if (!parsed) continue;
         if (seen.has(parsed.id)) continue;
         seen.add(parsed.id);

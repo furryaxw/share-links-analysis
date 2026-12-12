@@ -2,7 +2,8 @@
 
 import {Context, Session} from 'koishi';
 import {Link, ParsedInfo, PluginConfig} from '../types';
-import {escapeHtml, expandShortLink, getCookie, numeral} from '../utils';
+import {escapeHtml, expandShortLink, getCookie, getParamCI, numeral} from '../utils';
+import {HostSpec, registerHostSpec, scanPlatformUrls, toURL} from '../domains';
 
 export const name = "qqmusic";
 
@@ -31,82 +32,69 @@ function generateGuid(): string {
 
 // 插件启动时的初始化钩子 (由 core.ts 自动调用)
 export async function init(ctx: Context, config: PluginConfig) {
+    registerHostSpec(hostSpec);
     currentGuid = generateGuid();
     ctx.logger(`share-links-analysis:${name}`).info(`QQ 音乐已生成初始 GUID: ${currentGuid}`);
 }
 
-const linkRules = [
-    {
-        // 匹配 songDetail 链接
-        pattern: /(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)+qq\.com\/[^"'\s]*?songDetail\/([A-Za-z0-9]+)/gi,
-        type: "song" as const,
-    },
-    {
-        // 匹配 songmid 参数链接
-        pattern: /(?:https?:\/\/)?(?:[a-zA-Z0-9-]+\.)+qq\.com\/[^"'\s]*?\bsongmid=([A-Za-z0-9]+)/gi,
-        type: "song" as const,
-    },
-    {
-        // 匹配 QQ 音乐客户端生成的短链
-        pattern: /(?:https?:\/\/)?[a-zA-Z0-9-]+\.y\.qq\.com\/base\/fcgi-bin\/u\?[^"'\s]*?\b__=[a-zA-Z0-9]+/gi,
-        type: "short" as const,
-    }
-];
+// 本平台的域名等效关系
+// 长链在 y.qq.com（含各种 <sub>.y.qq.com 分享页）上，短链是 u.y.qq.com 的 fcgi 路径，所以这里登记主域
+const hostSpec: HostSpec = {
+    platform: name,
+    canonical: 'qq.com',
+    subdomains: 'any',
+};
 
+/** 短链特征：/base/fcgi-bin/u?__=<code>，这个码是一次性分享码，不能当 ID 用 */
+const SHORT_PATH = '/base/fcgi-bin/u';
+const SONG_DETAIL_PATH = /\/songDetail\/([A-Za-z0-9]+)/i;
+
+function songLink(songMid: string): Link {
+    return {platform: name, type: 'song', id: songMid, url: `https://y.qq.com/n/ryqq/songDetail/${songMid}`};
+}
+
+function isShortLink(url: URL): boolean {
+    // 路径不区分大小写（旧版正则带 i 旗标），一次性分享码只认这两个参数名
+    if (url.pathname.replace(/\/+$/, '').toLowerCase() !== SHORT_PATH) return false;
+    return !!(getParamCI(url.searchParams, '__') || getParamCI(url.searchParams, '_'));
+}
+
+/** 从已确认属于 QQ 音乐的链接里取出 songmid；取不到返回 null */
+function parseSongLink(url: URL): Link | null {
+    const songMid = getParamCI(url.searchParams, 'songmid') || SONG_DETAIL_PATH.exec(url.pathname)?.[1];
+    return songMid ? songLink(songMid) : null;
+}
+
+/**
+ * 在文本中匹配 QQ 音乐链接
+ *
+ * 短链只在这里展开成 songmid，展开失败就不产出 Link —— 一次性分享码不能进缓存键。
+ */
 export async function match(content: string, ctx: Context, config: PluginConfig): Promise<Link[]> {
     const results: Link[] = [];
     const seen = new Set<string>();
-    const initialLinks: Link[] = [];
-
-    // 1. 粗匹配
-    for (const rule of linkRules) {
-        let m;
-        rule.pattern.lastIndex = 0;
-        while ((m = rule.pattern.exec(content)) !== null) {
-            if (rule.type === 'short') {
-                const url = m[0].startsWith('http') ? m[0] : `https://${m[0]}`;
-                initialLinks.push({platform: name, type: rule.type, id: m[0], url});
-            } else {
-                const id = m[1];
-                // 统一构造长链作为基准
-                initialLinks.push({
-                    platform: name,
-                    type: rule.type,
-                    id,
-                    url: `https://y.qq.com/n/ryqq/songDetail/${id}`
-                });
-            }
-        }
-    }
 
     const logger = ctx.logger(`share-links-analysis:${name}`);
     const proxy = config.proxy_settings[name] ? config.proxy : undefined;
 
-    // 2. 短链还原及去重
-    for (const link of initialLinks) {
-        let finalLink = link;
+    for (const {url} of scanPlatformUrls(content, name)) {
+        let link: Link | null;
 
-        if (link.type === 'short') {
-            const finalUrl = await expandShortLink(ctx, link.url, config, logger, proxy);
-
-            // 尝试从跳转后的长链中提取 songmid
-            let idMatch = /songDetail\/([A-Za-z0-9]+)/.exec(finalUrl);
-            if (!idMatch) idMatch = /\bsongmid=([A-Za-z0-9]+)/.exec(finalUrl);
-
-            if (idMatch) {
-                finalLink = {
-                    platform: name,
-                    type: 'song',
-                    id: idMatch[1],
-                    url: `https://y.qq.com/n/ryqq/songDetail/${idMatch[1]}`
-                };
-            }
+        if (isShortLink(url)) {
+            const finalUrl = toURL(await expandShortLink(ctx, url.toString(), config, logger, proxy));
+            link = finalUrl ? parseSongLink(finalUrl) : null;
+        } else {
+            link = parseSongLink(url);
         }
 
-        const key = `${finalLink.type}:${finalLink.id}`;
-        if (!seen.has(key) && finalLink.type !== 'short') {
-            seen.add(key);
-            results.push(finalLink);
+        if (!link) {
+            logger.debug(`未能从链接中取得 QQ 音乐 songmid，跳过该链接: ${url}`);
+            continue;
+        }
+
+        if (!seen.has(link.id)) {
+            seen.add(link.id);
+            results.push(link);
         }
     }
     return results;
